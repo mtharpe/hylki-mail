@@ -1,0 +1,12 @@
+{
+  "commit": "3228ddfb326bad5cb700bc9caade6d5ffd17d87d",
+  "dovecot": "2.3.21 (47349e2482)",
+  "messages": 1250,
+  "raw_mime_bytes": 20331626,
+  "attachments": 50,
+  "attachment_bytes": 13107200,
+  "period_s": 0.025,
+  "build": "env CARGO_TARGET_DIR=$CARGO_TARGET_DIR cargo test --offline --bin hylki --no-run --message-format=json",
+  "kernel": "7.3.4-ogc8.1.fc45.x86_64",
+  "cpu_tick_hz": 100
+}

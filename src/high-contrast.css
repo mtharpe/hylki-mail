@@ -1,0 +1,52 @@
+/* Hylki in high contrast (#63): loaded on top of styles.css while
+   libadwaita's high-contrast mode is on (Accessibility > High Contrast in
+   GNOME Settings), and dropped when it is turned off. The default look is
+   in styles.css and stays as it is; only what reads poorly at higher
+   contrast is overridden here. */
+
+/* The protocol badges take the theme's own state colors, which libadwaita
+   keeps legible in high contrast, and an edge in the text's color. */
+@define-color hylki_imap_bg_color @accent_bg_color;
+@define-color hylki_imap_fg_color @accent_fg_color;
+@define-color hylki_pop3_bg_color @error_bg_color;
+@define-color hylki_pop3_fg_color @error_fg_color;
+@define-color hylki_jmap_bg_color @destructive_bg_color;
+@define-color hylki_jmap_fg_color @destructive_fg_color;
+@define-color hylki_oauth_bg_color @warning_bg_color;
+@define-color hylki_oauth_fg_color @warning_fg_color;
+
+/* The rules are repeated with the colors, so they hold whichever
+   provider GTK resolves a named color from. */
+.protocol-pill {
+  box-shadow: inset 0 0 0 1px currentColor;
+}
+.protocol-pill.imap {
+  background-color: @accent_bg_color;
+  color: @accent_fg_color;
+}
+.protocol-pill.pop3 {
+  background-color: @error_bg_color;
+  color: @error_fg_color;
+}
+.protocol-pill.jmap {
+  background-color: @destructive_bg_color;
+  color: @destructive_fg_color;
+}
+.protocol-pill.oauth {
+  background-color: @warning_bg_color;
+  color: @warning_fg_color;
+}
+
+/* The flagged star in the theme's warning color, which libadwaita darkens
+   on a light ground where the default gold falls short of WCAG AA. */
+@define-color hylki_star_color @warning_color;
+button.star-active,
+.star-icon {
+  color: @warning_color;
+}
+
+/* The keyboard focus, drawn solid rather than as a tint. */
+.attach-chip:focus-visible,
+.recipient-pill:focus-visible {
+  outline-color: @accent_color;
+}

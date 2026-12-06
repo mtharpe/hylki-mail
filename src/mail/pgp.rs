@@ -1,0 +1,351 @@
+//! OpenPGP (#133), first slice: decrypt and verify what arrives, through the
+//! user's own GnuPG — `gpg` on the path, the keyring in `~/.gnupg`, the agent
+//! (and its pinentry) for passphrases. Hylki never sees a secret key and never
+//! writes anything decrypted to disk: the worker renders a decrypted message
+//! straight to the reader and leaves the cache alone.
+//!
+//! What is recognised: PGP/MIME (RFC 3156) `multipart/encrypted` and
+//! `multipart/signed`, and the older inline forms — an armoured
+//! `-----BEGIN PGP MESSAGE-----` or a clear-signed block in the text body.
+//! Signing and encrypting outgoing mail, and key management, came in later
+//! slices.
+//!
+//! This file runs gpg; recognising and unwrapping incoming mail is in
+//! `inbound`, reading gpg's status lines in `status`, the keyring in `keys`,
+//! signing and encrypting in `outbound`.
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+pub(crate) mod autocrypt;
+pub(crate) mod discovery;
+mod inbound;
+mod keys;
+mod outbound;
+mod status;
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+pub(crate) use inbound::Shape;
+pub(crate) use inbound::{detect, is_encrypted, legacy_display_part, unwrap_message};
+pub(crate) use keys::{
+    delete_key, export_public, fetch_key, generate_key, import_keys, key_by_fingerprint,
+    key_display, list_keys, public_key_for, secret_key_by_fingerprint, secret_key_for,
+    still_unchecked, trust_key, ImportSummary, KeyInfo,
+};
+pub(crate) use outbound::{encrypt, sign_detached, Recipient};
+
+/// A GnuPG to talk to: the system one by default, or one with its own home
+/// directory (tests build a throwaway keyring).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Gpg {
+    /// `GNUPGHOME` for the child process; `None` = the user's own.
+    home: Option<PathBuf>,
+}
+
+impl Gpg {
+    /// The user's GnuPG (honouring `HYLKI_GNUPGHOME`, for trying an
+    /// alternative keyring without touching the real one).
+    pub(crate) fn system() -> Gpg {
+        Gpg {
+            home: std::env::var_os("HYLKI_GNUPGHOME").map(PathBuf::from),
+        }
+    }
+
+    /// A throwaway keyring in `home`, made 0700 when it is new, for tests.
+    #[cfg(test)]
+    pub(crate) fn at(home: PathBuf) -> Gpg {
+        Gpg::private_home(home).expect("a test keyring")
+    }
+
+    /// Hylki's own keyring for keys it found itself: from Autocrypt
+    /// headers, gossip and WKD. They are kept out of the user's keyring
+    /// because nobody chose them, and a key there is one gpg would pick
+    /// for that address everywhere else too. `None` without a data
+    /// directory.
+    pub(crate) fn discovered() -> Option<Gpg> {
+        Gpg::system().found_keyring()
+    }
+
+    /// The keyring of found keys that goes with this one: beside an
+    /// alternative home (`HYLKI_GNUPGHOME`, a test's), so a trial keyring
+    /// keeps its discoveries to itself, else in Hylki's data directory.
+    fn found_home(&self) -> Option<PathBuf> {
+        match &self.home {
+            Some(h) => Some(h.join("hylki-discovered")),
+            None => Some(crate::config::data_base()?.join("hylki/discovered-keys")),
+        }
+    }
+
+    /// [`Gpg::found_home`]'s keyring, made if it is not there yet.
+    pub(crate) fn found_keyring(&self) -> Option<Gpg> {
+        Gpg::private_home(self.found_home()?)
+    }
+
+    /// [`Gpg::found_home`]'s keyring, if anything was ever found.
+    pub(crate) fn found_keyring_if_any(&self) -> Option<Gpg> {
+        let home = self.found_home().filter(|h| h.is_dir())?;
+        Some(Gpg { home: Some(home) })
+    }
+
+    /// A keyring in `home`, made 0700 first when it is new. gpg refuses
+    /// a home others can read, and making the directory here rather than
+    /// letting gpg do it keeps a new gpg from setting it up for keyboxd,
+    /// a daemon per keyring that would outlive every lookup.
+    fn private_home(home: PathBuf) -> Option<Gpg> {
+        if !home.is_dir() {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            if let Err(e) = builder.create(&home) {
+                tracing::warn!(target: "hylki::pgp", "cannot make {}: {e}", home.display());
+                return None;
+            }
+        }
+        Some(Gpg { home: Some(home) })
+    }
+
+    fn command(&self) -> Command {
+        let mut c = Command::new("gpg");
+        // `--batch` keeps gpg off the terminal; the agent still asks for a
+        // passphrase through pinentry, which is exactly the prompt we want.
+        // The status lines go to a descriptor of their own ([`STATUS_FD`]),
+        // never to stderr: gpg prints names and comments from keys and
+        // messages there, and a line of that text that looked like a status
+        // line would be taken for one (CVE-2018-12020, #54).
+        c.args([
+            "--batch",
+            "--no-tty",
+            "--exit-on-status-write-error",
+            // A signature from an unknown key is not a reason to ask a
+            // keyserver, whatever gpg.conf says: lookups are the privacy
+            // settings' to allow (#71).
+            "--no-auto-key-retrieve",
+        ]);
+        if let Some(h) = &self.home {
+            c.env("GNUPGHOME", h);
+        }
+        c.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        c
+    }
+}
+
+/// Whether a `gpg` answers at all. Checked once per process.
+pub(crate) fn available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        Command::new("gpg")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    })
+}
+
+/// What one gpg run produced.
+#[derive(Debug, Default)]
+struct Run {
+    stdout: Vec<u8>,
+    /// Whether the child exited successfully. A cancelled passphrase can
+    /// leave partial armour on stdout, so empty output alone is no proof.
+    success: bool,
+    /// The `[GNUPG:] …` machine lines, prefix stripped.
+    status_lines: Vec<String>,
+    /// The last human line gpg printed, for a failure nobody parsed.
+    detail: Option<String>,
+}
+
+/// The descriptor gpg writes its `[GNUPG:]` status lines to in the child.
+const STATUS_FD: i32 = 3;
+/// The descriptor a detached signature is read from in the child.
+const SIGNATURE_FD: i32 = 4;
+
+/// Give the child the pipe ends `fds` as the descriptors their targets
+/// name, open across exec. Each end is first copied above every target, so
+/// placing one cannot overwrite another that happens to be numbered like a
+/// target. Runs between fork and exec: only async-signal-safe calls.
+fn place_fds(fds: &[(i32, i32)]) -> std::io::Result<()> {
+    let mut lifted = [(-1, -1); 2];
+    for (slot, &(fd, target)) in lifted.iter_mut().zip(fds) {
+        // SAFETY: fcntl on a descriptor this process owns.
+        let high = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 10) };
+        if high < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        *slot = (high, target);
+    }
+    for &(high, target) in lifted.iter().take(fds.len()) {
+        // SAFETY: dup2 between descriptors this process owns; the copy it
+        // makes is not close-on-exec, which is the point.
+        if unsafe { libc::dup2(high, target) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Run gpg with `input` on stdin and, for a detached verification, the
+/// signature on a pipe of its own (gpg takes the signature as a file and the
+/// data on stdin; `--enable-special-filenames` lets that file be `-&4`). No
+/// part of a message is written to disk, and nothing in a shared directory
+/// can be swapped under gpg (#54).
+fn run(gpg: &Gpg, args: &[&str], input: &[u8], detached_sig: Option<&[u8]>) -> Run {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let failed = |e: std::io::Error| Run {
+        detail: Some(format!("gpg: {e}")),
+        ..Default::default()
+    };
+    let (status_reader, status_writer) = match std::io::pipe() {
+        Ok(p) => p,
+        Err(e) => return failed(e),
+    };
+    let sig_pipe = match detached_sig.map(|_| std::io::pipe()).transpose() {
+        Ok(p) => p,
+        Err(e) => return failed(e),
+    };
+    let mut cmd = gpg.command();
+    if sig_pipe.is_some() {
+        cmd.arg("--enable-special-filenames");
+    }
+    cmd.args(["--status-fd", &STATUS_FD.to_string()]);
+    cmd.args(args);
+    if sig_pipe.is_some() {
+        // The special filename starts with '-', so end option parsing.
+        cmd.arg("--");
+        cmd.arg(format!("-&{SIGNATURE_FD}"));
+        cmd.arg("-");
+    }
+    let mut fds = vec![(status_writer.as_raw_fd(), STATUS_FD)];
+    if let Some((reader, _)) = &sig_pipe {
+        fds.push((reader.as_raw_fd(), SIGNATURE_FD));
+    }
+    // SAFETY: the closure only calls `place_fds`, which is async-signal-safe
+    // and allocates nothing (`fds` was built before the fork).
+    unsafe {
+        cmd.pre_exec(move || place_fds(&fds));
+    }
+    let spawned = cmd.spawn();
+    // The child has its copies: the parent's write end of the status pipe
+    // must close, or reading it would never see the end.
+    drop(status_writer);
+    let sig_writer = sig_pipe.map(|(reader, writer)| {
+        drop(reader);
+        writer
+    });
+    let mut child = match spawned {
+        Ok(c) => c,
+        Err(e) => return failed(e),
+    };
+    // Feed stdin and the signature from threads, and drain the status pipe
+    // from another: gpg may write before it has read everything, and a pipe
+    // full both ways is a deadlock.
+    let stdin = child.stdin.take();
+    let input = input.to_vec();
+    let feeder = std::thread::spawn(move || {
+        if let Some(mut s) = stdin {
+            let _ = s.write_all(&input);
+        }
+    });
+    let sig_feeder = sig_writer
+        .zip(detached_sig.map(<[u8]>::to_vec))
+        .map(|(mut w, sig)| {
+            std::thread::spawn(move || {
+                let _ = w.write_all(&sig);
+            })
+        });
+    let status_drain = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut reader = status_reader;
+        let mut bytes = Vec::new();
+        let _ = reader.read_to_end(&mut bytes);
+        bytes
+    });
+    let output = child.wait_with_output();
+    let _ = feeder.join();
+    if let Some(f) = sig_feeder {
+        let _ = f.join();
+    }
+    let status_bytes = status_drain.join().unwrap_or_default();
+    let Ok(output) = output else {
+        return Run {
+            detail: Some("gpg: no output".into()),
+            ..Default::default()
+        };
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // A lock left by a gpg or keyboxd that is no longer serving it makes
+    // every call wait about ten seconds and then fail (#316); say so at a
+    // level the exported log keeps.
+    if let Some(line) = stderr.lines().find(|l| l.contains("waiting for lock")) {
+        tracing::warn!(
+            target: "hylki::pgp",
+            "gpg {} waited on a keyring lock: {}",
+            args.last().copied().unwrap_or(""),
+            line.trim_start_matches("gpg: ").trim()
+        );
+    }
+    let (status_lines, detail) = read_output(&stderr, &status_bytes);
+    for s in &status_lines {
+        tracing::debug!(target: "hylki::pgp", "[GNUPG:] {s}");
+    }
+    Run {
+        stdout: output.stdout,
+        success: output.status.success(),
+        status_lines,
+        detail,
+    }
+}
+
+/// What a gpg run said: its status lines, from what it wrote to
+/// [`STATUS_FD`] with the `[GNUPG:] ` prefix stripped, and the last human
+/// line of its stderr. A `[GNUPG:]` line on stderr is gpg repeating text from
+/// a key or a message, never a status, and is only ever a human line here
+/// (#54). gpg escapes any line break inside a status value, so each line on
+/// the status descriptor is one status.
+fn read_output(stderr: &str, status: &[u8]) -> (Vec<String>, Option<String>) {
+    let status_lines = String::from_utf8_lossy(status)
+        .lines()
+        .filter_map(|l| l.strip_prefix("[GNUPG:] "))
+        .map(str::to_string)
+        .collect();
+    let mut detail = None;
+    for line in stderr.lines().filter(|l| !l.trim().is_empty()) {
+        let l = line.trim_start_matches("gpg: ").trim().to_string();
+        tracing::debug!(target: "hylki::pgp", "gpg: {l}");
+        detail = Some(l);
+    }
+    (status_lines, detail)
+}
+
+/// The key ids an encrypted message names (all zeros for a hidden
+/// recipient), without decrypting it. For tests.
+#[cfg(test)]
+pub(crate) fn encrypted_to(gpg: &Gpg, armored: &[u8]) -> Vec<String> {
+    run(gpg, &["--list-only", "--decrypt"], armored, None)
+        .status_lines
+        .iter()
+        .filter_map(|l| l.strip_prefix("ENC_TO "))
+        .map(|r| r.split(' ').next().unwrap_or("").to_string())
+        .collect()
+}
+
+/// Stop the daemons a test keyring started, and remove it. For tests.
+#[cfg(test)]
+pub(crate) fn drop_test_keyring(home: &std::path::Path) {
+    let _ = Command::new("gpgconf")
+        .env("GNUPGHOME", home)
+        .args(["--kill", "all"])
+        .status();
+    let _ = std::fs::remove_dir_all(home);
+}

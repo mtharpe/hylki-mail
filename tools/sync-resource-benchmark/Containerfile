@@ -1,0 +1,5 @@
+FROM docker.io/library/ubuntu:24.04
+RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends dovecot-imapd openssl && rm -rf /var/lib/apt/lists/*
+RUN useradd --uid 2000 --create-home fixture
+COPY dovecot.conf /etc/dovecot/fixture.conf
+CMD ["sh", "-ec", "openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost -keyout /etc/dovecot/fixture.key -out /etc/dovecot/fixture.crt 2>/dev/null; exec dovecot -F -c /etc/dovecot/fixture.conf"]

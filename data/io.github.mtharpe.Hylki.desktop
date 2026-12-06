@@ -1,0 +1,30 @@
+[Desktop Entry]
+Name=Hylki
+GenericName=Email Client
+Comment=A GNOME-native email client built with Rust and libadwaita.
+# %U, not %u: a file manager hands every selected file to one launch, so
+# they all land in the same message ("Send with Hylki" from GNOME Files).
+Exec=hylki %U
+Icon=io.github.mtharpe.Hylki
+Terminal=false
+Type=Application
+Categories=GNOME;GTK;Network;Email;
+Keywords=Email;Mail;IMAP;
+MimeType=x-scheme-handler/mailto;x-scheme-handler/mid;message/rfc822;application/vnd.ms-outlook;
+StartupNotify=true
+StartupWMClass=io.github.mtharpe.Hylki
+Actions=new-message;contacts;attachments;
+# Earlier names, for desktops that carry favourites across a rename.
+X-Flatpak-RenamedFrom=co.hyprlab.Vireo.desktop;com.getveem.Veem.desktop;
+
+[Desktop Action new-message]
+Name=New Message
+Exec=hylki mailto:
+
+[Desktop Action contacts]
+Name=Contacts
+Exec=hylki --contacts
+
+[Desktop Action attachments]
+Name=Attachments
+Exec=hylki --attachments

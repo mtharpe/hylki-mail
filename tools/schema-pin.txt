@@ -1,0 +1,4 @@
+# The last reviewed cache schema: SCHEMA_VERSION (src/cache/schema.rs) and
+# the number of ADDED_COLUMNS (src/cache/open.rs). tools/check-schema-pin.py
+# fails CI when the source no longer matches; see docs/UPSTREAM-MERGE.md.
+29 23

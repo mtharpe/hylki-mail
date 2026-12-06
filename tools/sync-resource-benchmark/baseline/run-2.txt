@@ -1,0 +1,17 @@
+
+running 1 test
+test worker::imap::sync_resource_probe::sync_resource_probe ... PHASE initial_sync
+PHASE summary_backfill
+PHASE attachment_prefetch
+PHASE steady_sync
+PHASE seed_legacy_bodies
+PHASE body_backfill_startup
+STARTUP_BACKFILL Err(SqliteFailure(Error { code: ReadOnly, extended_code: 8 }, Some("attempt to write a readonly database")))
+PHASE body_backfill_writable_control
+PHASE attachment_retention
+PHASE compact
+PHASE closed
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1949 filtered out; finished in 19.83s
+

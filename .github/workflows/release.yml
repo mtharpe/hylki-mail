@@ -1,0 +1,378 @@
+name: Release
+run-name: Release ${{ github.ref_name }}
+
+# This fork's release builds: a `v<version>` tag, where <version> is the one
+# in Cargo.toml, builds the x86_64 AppImage and a single-file x86_64 Flatpak
+# bundle on GitHub's runners and uploads both, with their SHA-256 sums, to
+# a draft GitHub release. Publishing follows independent verification.
+#
+# There is no beta channel: a preflight job checks the tag before anything is
+# built and refuses a beta (-beta.N) or any other prerelease tag, and a beta
+# version in Cargo.toml. The one exception is v0.0.0-ci-test.N, a throwaway
+# tag for trying this workflow: it builds whatever the tagged commit holds and
+# creates a draft prerelease.
+#
+# Started by hand (workflow_dispatch), or by a pull request that touches the
+# packaging recipe, it builds the same two files from that branch and keeps
+# them as run artifacts only: no tag, no release.
+#
+# The Flatpak is built from the checked-out commit, never from the upstream
+# source io.github.mtharpe.Hylki.yml pins (that manifest stays as upstream has it):
+# tools/local-manifest.sh swaps its git source for this checkout, and the
+# Flatpak job proves the result. The sources it compiled match this commit
+# file for file, and the bundle's binary is the one that was built (#68).
+#
+# Nothing here talks to upstream's infrastructure (Flatout, hylki.hyprlab.co,
+# the signed OSTree repo) or uses a secret: the only credential is the
+# workflow's own GITHUB_TOKEN, read-only except in the release job. The
+# AppImage carries no update information, so no AppImage updater can replace
+# it with upstream's build. Updates go through `gh release download`
+# (docs/INSTALLING-FORK.md).
+#
+# The aarch64 builds upstream ran are gone on purpose: x86_64 only.
+#
+# No build cache: a run started by a tag can only read caches saved by that
+# same tag or by the default branch, so a cache saved on one tag is never
+# found by the next. It would only fill the repository's 10 GB cache quota
+# and push out the CI workflow's cache on main. Every release builds cold,
+# about 25-30 minutes per job, the two jobs in parallel.
+#
+# Pinned: container images by digest, actions by commit, the helpers both
+# builds download by commit, the cargo generator's Python packages by
+# version. Not pinned: the Arch packages the AppImage build installs with
+# `pacman -Syu` (a rolling distribution; the build wants current GTK and
+# WebKitGTK), Ubuntu's flatpak-builder package, and the Flathub runtime,
+# SDK and Rust extension the Flatpak build installs.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+  # A change to the packaging recipe or to what it packages beyond the code
+  # (dependencies, desktop data, translations) gets a full test build before
+  # merge: about 45 minutes of runner time per push (AppImage and Flatpak in
+  # parallel). Ordinary code changes do not.
+  pull_request:
+    paths:
+      - io.github.mtharpe.Hylki.yml
+      - Cargo.lock
+      - data/**
+      - po/**
+      - tools/local-manifest.sh
+      - tools/build-appimage.sh
+      - packaging/**
+      - .github/workflows/release.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # The pkgforge helpers the AppImage build fetches, pinned to one commit.
+  HYLKI_SHARUN_REF: 2e3e488fcd176fcfc9bb580e0ce26544c51af9e1
+  # flatpak-cargo-generator.py, pinned likewise.
+  CARGO_GENERATOR_REF: 9d86d336a39b9af38b86f114b6ce5820fe260f91
+
+jobs:
+  preflight:
+    name: Check the tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          sparse-checkout: Cargo.toml
+          sparse-checkout-cone-mode: false
+
+      - name: Check the tag matches Cargo.toml and is not a beta
+        id: check
+        run: |
+          want="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          [ -n "$want" ] || { echo "::error::no version in Cargo.toml"; exit 1; }
+          echo "version=$want" >> "$GITHUB_OUTPUT"
+          case "$want" in
+            *-*) echo "::error::Cargo.toml version $want is a prerelease; this fork publishes no beta or prerelease versions"
+                 exit 1 ;;
+          esac
+          if [ "$GITHUB_EVENT_NAME" != push ]; then
+            echo "not a tag push ($GITHUB_EVENT_NAME): builds $want as run artifacts, publishes nothing"
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          tag="$GITHUB_REF_NAME"
+          case "$tag" in
+            v0.0.0-ci-test.[0-9]*)
+              echo "throwaway test tag $tag: builds $want, published as a prerelease"
+              echo "prerelease=true" >> "$GITHUB_OUTPUT" ;;
+            *-beta*)
+              echo "::error::$tag is a beta tag; this fork publishes no beta releases. Tag v$want instead."
+              exit 1 ;;
+            "v$want")
+              echo "releasing $want"
+              echo "prerelease=false" >> "$GITHUB_OUTPUT" ;;
+            *)
+              echo "::error::tag $tag does not match the Cargo.toml version: expected v$want"
+              exit 1 ;;
+          esac
+
+  appimage:
+    name: AppImage x86_64
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    container: ghcr.io/pkgforge-dev/archlinux@sha256:69c3ae2d3f8a58cdb61b63afacc943d58f998ed4435eca2755f3cd478920d9a2
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Disk headroom before the build
+        # Measured, not freed: the cold build fits today (#110). If this
+        # drops near the build's use, free the host toolchains as ci.yml does.
+        run: df -h /__w
+
+      - name: Build
+        env:
+          # Empty: no update information in the bundle (see the top).
+          HYLKI_APPIMAGE_UPDATES: ''
+        run: tools/build-appimage.sh
+
+      - name: Disk headroom after the build
+        if: always()
+        run: df -h /__w
+
+      - name: Check the result is the right app, version and architecture
+        env:
+          WANT: ${{ needs.preflight.outputs.version }}
+        run: |
+          out="packaging/out/Hylki-x86_64.AppImage"
+          file "$out" | tee /dev/stderr
+          cat packaging/out/appinfo
+          grep -qx "X-AppImage-Version=$WANT" packaging/out/appinfo \
+            || { echo "built app is not $WANT" >&2; exit 1; }
+          grep -qx "X-AppImage-Arch=x86_64" packaging/out/appinfo \
+            || { echo "built app is not x86_64" >&2; exit 1; }
+          upd="$(readelf -p .upd_info "$out" 2>/dev/null | sed -n 's/^ *\[ *0\] *//p')"
+          [ -z "$upd" ] || { echo "unexpected update information: $upd" >&2; exit 1; }
+          mkdir -p dist
+          mv "$out" dist/
+          ls -l dist
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: appimage-x86_64
+          path: dist/*.AppImage
+          retention-days: 14
+          if-no-files-found: error
+
+  flatpak:
+    name: Flatpak x86_64
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    # No container: flatpak-builder runs on the runner itself, from Ubuntu's
+    # packages, so it can set up its bubblewrap sandbox without a privileged
+    # container, and freeing disk space needs only sudo on the runner.
+    steps:
+      - name: Free disk space on the runner
+        # The runner's root disk has ~6.5 GB free and /mnt is the same disk,
+        # not a second one; poppler, the Rust build and the runtime need
+        # more. These preinstalled toolchains are not used by this job.
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/.ghcup /opt/hostedtoolcache /usr/share/swift \
+                      /usr/local/share/powershell /usr/local/share/chromium \
+                      /usr/local/lib/node_modules
+          sudo docker image prune --all --force >/dev/null
+          df -h /
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install flatpak-builder
+        run: |
+          for attempt in 1 2 3; do
+            if sudo apt-get update; then
+              missing=""
+              for package in flatpak flatpak-builder python3-venv; do
+                candidate="$(apt-cache policy "$package" | sed -n 's/^  Candidate: //p')"
+                if [ -z "$candidate" ] || [ "$candidate" = "(none)" ]; then
+                  missing="$missing $package"
+                fi
+              done
+              if [ -z "$missing" ]; then
+                break
+              fi
+            else
+              missing=" APT index refresh"
+            fi
+
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::APT indexes still lack required packages:$missing"
+              for package in flatpak flatpak-builder python3-venv; do
+                apt-cache policy "$package"
+              done
+              exit 1
+            fi
+            echo "::warning::APT indexes are incomplete:$missing; retrying refresh ($attempt/3)"
+            sleep 15
+          done
+          sudo apt-get install -y flatpak flatpak-builder python3-venv
+          flatpak-builder --version
+          flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+
+      - name: Vendor the crate sources, point at this checkout, install the SDK
+        # cargo-sources.json pins every crate tarball for the offline build in
+        # the sandbox; it comes out of the committed Cargo.lock.
+        # local-manifest.sh swaps the manifest's pinned upstream git source
+        # for this checkout, everything else stays the release recipe.
+        run: |
+          curl -fsSL -o /tmp/gen-cargo-sources.py \
+            "https://raw.githubusercontent.com/flatpak/flatpak-builder-tools/$CARGO_GENERATOR_REF/cargo/flatpak-cargo-generator.py"
+          python3 -m venv /tmp/gen-venv
+          /tmp/gen-venv/bin/pip install --quiet aiohttp==3.14.5 tomlkit==0.15.3 pyyaml==6.0.3
+          /tmp/gen-venv/bin/python /tmp/gen-cargo-sources.py Cargo.lock -o cargo-sources.json
+          test -s cargo-sources.json
+          tools/local-manifest.sh "$PWD/release-manifest.yml" "$PWD/io.github.mtharpe.Hylki.yml"
+          if grep -n 'github.com/hyprlab' release-manifest.yml; then
+            echo "manifest still points at upstream" >&2; exit 1
+          fi
+          # The hylki module's one source is this checkout, nothing else.
+          /tmp/gen-venv/bin/python - release-manifest.yml "$PWD" <<'PY'
+          import sys, yaml
+          manifest, here = sys.argv[1], sys.argv[2]
+          mods = [m for m in yaml.safe_load(open(manifest))["modules"]
+                  if isinstance(m, dict) and m.get("name") == "hylki"]
+          assert len(mods) == 1, f"expected one hylki module, found {len(mods)}"
+          srcs = [s for s in mods[0]["sources"] if isinstance(s, dict)]
+          assert [s["type"] for s in srcs] == ["dir"], srcs
+          assert srcs[0]["path"] == here, (srcs[0]["path"], here)
+          print(f"hylki builds from {here}")
+          PY
+          # The runtime, SDK and SDK extensions come from the manifest itself
+          # (runtime, runtime-version, sdk, sdk-extensions), so a runtime bump
+          # there cannot drift from what this job installs. The extensions'
+          # branch follows the SDK's own extension point. Flathub's CDN now and
+          # then fails a download; a retry goes around it.
+          for attempt in 1 2 3; do
+            flatpak-builder --user --install-deps-from=flathub --install-deps-only \
+              --state-dir=/tmp/deps-state /tmp/deps-build release-manifest.yml && break
+            [ "$attempt" = 3 ] && exit 1
+            echo "install attempt $attempt failed; retrying"; sleep 30
+          done
+          flatpak list --user --runtime --columns=application,branch
+
+      - name: Build and bundle
+        run: |
+          # --keep-build-dirs: the next step compares the sources the hylki
+          # module compiled with this commit.
+          flatpak-builder --user --force-clean --disable-rofiles-fuse \
+            --keep-build-dirs \
+            --repo=repo --default-branch=stable \
+            build-dir release-manifest.yml
+          flatpak build-bundle \
+            --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo \
+            repo Hylki-x86_64.flatpak io.github.mtharpe.Hylki stable
+          df -h /
+
+      - name: Check the result is the right app, version and architecture
+        env:
+          WANT: ${{ needs.preflight.outputs.version }}
+        run: |
+          ls -l Hylki-x86_64.flatpak
+          file build-dir/files/bin/hylki | tee /dev/stderr | grep -q 'x86-64'
+          grep -q "version=\"$WANT\"" \
+            build-dir/files/share/metainfo/io.github.mtharpe.Hylki.metainfo.xml \
+            || { echo "built app is not $WANT" >&2; exit 1; }
+          mkdir -p dist && mv Hylki-x86_64.flatpak dist/
+
+      - name: Prove the bundle holds this commit's code
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        # 1. Every tracked file the hylki module was built from is this
+        #    commit's file, byte for byte. Only tracked files: the rest of the
+        #    build dir is the vendored crates and cargo config, which come
+        #    from cargo-sources.json, generated from this commit's Cargo.lock.
+        #    On a pull request the commit is the test merge GitHub builds;
+        #    the summary also names the PR head.
+        # 2. The binary in the installed bundle is the binary built from it.
+        run: |
+          built=$(readlink -f .flatpak-builder/build/hylki)
+          test -f "$built/Cargo.toml" || { echo "no kept hylki build dir" >&2; ls .flatpak-builder/build >&2; exit 1; }
+          n=0
+          while IFS= read -r -d '' f; do
+            case "$f" in .flatpak-builder/*|dist/*|target/*|packaging/out/*|.superpowers/*) continue ;; esac
+            cmp -s -- "$f" "$built/$f" || { echo "differs from this commit: $f" >&2; exit 1; }
+            n=$((n + 1))
+          done < <(git ls-files -z)
+          [ "$n" -gt 100 ] || { echo "only $n files compared" >&2; exit 1; }
+          echo "$n tracked files of $(git rev-parse HEAD) match the sources hylki was built from"
+
+          flatpak install --user -y --noninteractive --bundle dist/Hylki-x86_64.flatpak
+          loc=$(flatpak info --user --show-location io.github.mtharpe.Hylki)
+          want=$(sha256sum < build-dir/files/bin/hylki)
+          got=$(sha256sum < "$loc/files/bin/hylki")
+          [ "$want" = "$got" ] || { echo "bundle binary differs from the build" >&2; exit 1; }
+          flatpak info --user io.github.mtharpe.Hylki
+          {
+            echo "### Flatpak source proof"
+            echo "- commit built: \`$(git rev-parse HEAD)\`"
+            [ -z "$PR_HEAD" ] || echo "- pull request head: \`$PR_HEAD\` (the commit built is its test merge)"
+            echo "- $n tracked files identical in the hylki build dir"
+            echo "- bundle /app/bin/hylki sha256: \`${got%% *}\`, same as the build"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: flatpak-x86_64
+          path: dist/*.flatpak
+          retention-days: 14
+          if-no-files-found: error
+
+  release:
+    name: Stage the GitHub release draft
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [preflight, appimage, flatpak]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum -- *.AppImage *.flatpak | tee SHA256SUMS
+          ls -l
+
+      - name: Upload the packages to a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
+        run: |
+          kind=()
+          if [ "$PRERELEASE" = true ]; then kind=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --draft \
+            --title "Hylki ${GITHUB_REF_NAME#v}" \
+            --notes "Draft pending package verification and final release notes." \
+            "${kind[@]}" \
+            dist/*.AppImage dist/*.flatpak dist/SHA256SUMS
+          gh release view "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" --json isDraft | jq -e '.isDraft'

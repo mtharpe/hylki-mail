@@ -1,0 +1,161 @@
+name: CI
+run-name: CI ${{ github.ref_name }}
+
+# The test gate the release workflows lacked: nothing else ran `cargo test`,
+# so a parser, sanitizer or cache regression could reach a tag unnoticed
+# (and HYLKI_BLESS_GOLDEN could rewrite the goldens with no reviewer). The
+# job uses the same Arch container as the AppImage build and installs the
+# packages its script installs (tools/build-appimage.sh), because that is
+# where the GTK 4, libadwaita and WebKitGTK 6 development headers are known
+# to line up.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/pkgforge-dev/archlinux:latest
+      # The runner's root disk starts with ~15 GB free, and this job ran out
+      # of it (#110): the container image, the GTK/WebKit packages, the test
+      # and clippy builds and the cache archive all share that one disk.
+      # Steps run inside the container, so the host's unused toolchains are
+      # mounted in to be emptied by the first step. Same list as the release
+      # workflow's Flatpak job, which frees them on the host with sudo.
+      volumes:
+        - /usr/share/dotnet:/host-free/dotnet
+        - /usr/local/lib/android:/host-free/android
+        - /opt/ghc:/host-free/ghc
+        - /usr/local/.ghcup:/host-free/ghcup
+        - /opt/hostedtoolcache:/host-free/hostedtoolcache
+        - /usr/share/swift:/host-free/swift
+        - /usr/local/share/powershell:/host-free/powershell
+        - /usr/local/share/chromium:/host-free/chromium
+        - /usr/local/lib/node_modules:/host-free/node_modules
+    timeout-minutes: 60
+
+    steps:
+      - name: Free disk space on the runner
+        run: |
+          echo "== before"; df -h /__w
+          find /host-free -mindepth 2 -maxdepth 2 -exec rm -rf {} +
+          echo "== after"; df -h /__w
+
+      - uses: actions/checkout@v4
+
+      - name: Install build and test dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel git rust pkgconf gtk4 libadwaita webkitgtk-6.0 \
+            poppler-glib poppler-data openssl gettext wayland \
+            xorg-server-xvfb xorg-xauth python
+
+      - name: Check out the base for the cache schema check
+        if: github.event_name != 'workflow_dispatch'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.event.before }}
+          path: .schema-base
+
+      - name: Cache schema pin
+        # A column added to ADDED_COLUMNS without a SCHEMA_VERSION bump never
+        # reaches a cache already at that version (upstream #689 in the
+        # 1.49.2 merge). The check compares with the base, so editing the pin
+        # alongside the source cannot get past it. A manual run has no base
+        # and checks the pin only. See docs/UPSTREAM-MERGE.md.
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          python tools/test_check_schema_pin.py
+          if [ "$EVENT" = workflow_dispatch ]; then
+            python tools/check-schema-pin.py
+          else
+            python tools/check-schema-pin.py --base .schema-base
+            rm -rf .schema-base
+          fi
+
+      - name: Cache the cargo registry and build
+        # Caching all of target/ with a restore-key fallback grew the archive
+        # on every Cargo.lock change (stale dependency builds, incremental
+        # data, this crate's own test binaries) to ~2 GB compressed, until
+        # writing it filled the disk (#110). rust-cache keeps only the
+        # dependency builds and the registry, prunes what the current
+        # Cargo.lock no longer uses, and turns off incremental compilation.
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Test
+        # One test needs a real session for the host time zone
+        # (datefmt::changing_host_timezone_refreshes_formatting_without_
+        # changing_the_instant) and fails in a bare container. Everything
+        # else runs, including the golden and characterization suites.
+        run: >-
+          cargo test --
+          --skip changing_host_timezone_refreshes_formatting_without_changing_the_instant
+
+      - name: GTK display tests
+        # `cargo test` skips the tests marked "needs a GTK display", and they
+        # cannot share one process: GTK refuses a second test thread. The
+        # script runs each alone under its own Xvfb, so a keyboard focus or
+        # list regression (#40) fails here instead of passing silently.
+        run: tools/display-tests.sh --xvfb
+
+      - name: List display tests at 10 pt and 11 pt default fonts
+        # The message-list fixtures measure their window in rows, and a
+        # row's height follows the font. A host with no GTK settings uses
+        # 10 pt, a GNOME session 11 pt; the fixtures must pass at both (#74).
+        # A private XDG_CONFIG_HOME sets the default font for each run.
+        run: |
+          for size in 10 11; do
+            cfg=$(mktemp -d)
+            mkdir -p "$cfg/gtk-4.0"
+            printf '[Settings]\ngtk-font-name=Sans %s\n' "$size" > "$cfg/gtk-4.0/settings.ini"
+            echo "== default GTK font: Sans $size"
+            XDG_CONFIG_HOME=$cfg tools/display-tests.sh --xvfb message_list::tests
+          done
+
+      - name: Clippy
+        # The tree carries a handful of style lints, so warnings are
+        # informational for now; an actual failure still fails this step.
+        run: cargo clippy --all-targets
+
+      - name: Disk headroom before the cache save
+        # The cache archive is written after this step, onto the same disk.
+        if: always()
+        run: |
+          df -h /__w
+          du -sh target "${CARGO_HOME:-$HOME/.cargo}" 2>/dev/null || true
+
+  flatpak-source:
+    # The release Flatpak builds this checkout only because
+    # tools/local-manifest.sh can swap the manifest's pinned upstream source
+    # for it. An upstream sync that changes how io.github.mtharpe.Hylki.yml pins that
+    # source would break the swap at tag time; this catches it on the PR,
+    # in seconds, without building anything.
+    name: Flatpak builds this checkout
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Swap the manifest source for the checkout
+        run: |
+          tools/local-manifest.sh "$RUNNER_TEMP/local.yml" "$PWD/io.github.mtharpe.Hylki.yml"
+          if grep -n 'github.com/hyprlab' "$RUNNER_TEMP/local.yml"; then
+            echo "manifest still points at upstream" >&2; exit 1
+          fi
+          grep -qx "        path: $PWD" "$RUNNER_TEMP/local.yml" \
+            || { echo "no dir source at the checkout" >&2; exit 1; }
+          echo "hylki builds from $PWD"

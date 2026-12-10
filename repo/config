@@ -1,0 +1,12 @@
+[core]
+repo_version=1
+mode=archive-z2
+indexed-deltas=true
+
+[flatpak]
+title=Hylki
+comment=Hylki GNOME-native email client
+description=Self-updating Flatpak repository for Hylki (io.github.mtharpe.Hylki)
+homepage=https://github.com/mtharpe/hylki-mail
+icon=https://mtharpe.github.io/hylki-mail/io.github.mtharpe.Hylki.svg
+default-branch=stable

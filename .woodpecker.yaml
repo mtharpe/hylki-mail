@@ -20,11 +20,14 @@ steps:
 
   - name: test-and-clippy
     image: ghcr.io/pkgforge-dev/archlinux@sha256:69c3ae2d3f8a58cdb61b63afacc943d58f998ed4435eca2755f3cd478920d9a2
-    privileged: true
     commands:
       - |
         bash -euo pipefail -c '
-          pacman -Syu --noconfirm --needed             base-devel git rust pkgconf gtk4 libadwaita webkitgtk-6.0             poppler-glib poppler-data openssl gettext wayland             xorg-server-xvfb xorg-xauth python clang
+          sed -i "s/^#DisableSandbox/DisableSandbox/" /etc/pacman.conf
+          pacman -Syu --noconfirm --needed \
+            base-devel git rust pkgconf gtk4 libadwaita webkitgtk-6.0 \
+            poppler-glib poppler-data openssl gettext wayland \
+            xorg-server-xvfb xorg-xauth python clang
           python tools/test_check_schema_pin.py
           python tools/check-schema-pin.py
           cargo test -- --skip changing_host_timezone_refreshes_formatting_without_changing_the_instant
